@@ -1,7 +1,12 @@
 const express = require('express');
 const cors = require('cors');
 const { execute, getConnection, getPublicDatabaseConfig, query } = require('./db');
+const { notificarPartidaCadastrada } = require('./mailer');
 const { calculatePoints, canEditPrediction, normalizeMatchTime, validateScoreValue } = require('./utils');
+
+// Ao registrar ou alterar um palpite do apostador de id 5, o mesmo palpite e replicado para o apostador de id 7.
+const APOSTADOR_ORIGEM_REPLICA = 5;
+const APOSTADOR_DESTINO_REPLICA = 7;
 
 function asyncHandler(handler) {
   return (req, res, next) => {
@@ -31,6 +36,49 @@ function mapPalpite(palpite) {
     palpiteVisitante: palpite.palpite_visitante,
     pontuacao: palpite.pontuacao,
   };
+}
+
+// Replica o palpite para o apostador destino (id 7) quando a origem e o apostador de id 5.
+// Uma falha na replicacao e registrada mas nao interrompe o salvamento principal.
+async function replicarPalpiteParaApostadorDestino(idApostador, idPartida, palpiteMandante, palpiteVisitante) {
+  if (idApostador !== APOSTADOR_ORIGEM_REPLICA) {
+    return;
+  }
+
+  try {
+    const destino = await query('SELECT id FROM apostadores WHERE id = ?', [APOSTADOR_DESTINO_REPLICA]);
+
+    if (destino.length === 0) {
+      return;
+    }
+
+    const existentes = await query('SELECT id FROM palpites WHERE id_apostador = ? AND id_partida = ?', [
+      APOSTADOR_DESTINO_REPLICA,
+      idPartida,
+    ]);
+
+    if (existentes[0]) {
+      await execute(
+        `
+          UPDATE palpites
+          SET palpite_mandante = ?, palpite_visitante = ?, pontuacao = 0
+          WHERE id = ?
+        `,
+        [palpiteMandante, palpiteVisitante, existentes[0].id]
+      );
+      return;
+    }
+
+    await execute(
+      `
+        INSERT INTO palpites (id_apostador, id_partida, palpite_mandante, palpite_visitante, pontuacao)
+        VALUES (?, ?, ?, ?, 0)
+      `,
+      [APOSTADOR_DESTINO_REPLICA, idPartida, palpiteMandante, palpiteVisitante]
+    );
+  } catch (error) {
+    console.error(`Falha ao replicar o palpite para o apostador ${APOSTADOR_DESTINO_REPLICA}:`, error);
+  }
 }
 
 function createApp() {
@@ -190,7 +238,13 @@ function createApp() {
         [result.insertId]
       );
 
-      return res.status(201).json(mapPartida(partidas[0]));
+      const partidaCriada = mapPartida(partidas[0]);
+
+      notificarPartidaCadastrada(partidaCriada).catch((error) => {
+        console.error('Falha ao enviar o e-mail de cadastro de partida:', error);
+      });
+
+      return res.status(201).json(partidaCriada);
     })
   );
 
@@ -316,6 +370,8 @@ function createApp() {
           [existing.id]
         );
 
+        await replicarPalpiteParaApostadorDestino(idApostador, idPartida, palpiteMandante, palpiteVisitante);
+
         return res.json({
           message: 'Palpite atualizado com sucesso.',
           palpite: mapPalpite(updated[0]),
@@ -348,6 +404,8 @@ function createApp() {
           `,
           [result.insertId]
         );
+
+        await replicarPalpiteParaApostadorDestino(idApostador, idPartida, palpiteMandante, palpiteVisitante);
 
         return res.status(201).json({
           message: 'Palpite registrado com sucesso.',
